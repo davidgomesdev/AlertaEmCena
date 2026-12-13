@@ -18,9 +18,10 @@ use serenity::cache::Settings;
 use serenity::model::id::ChannelId;
 use serenity::prelude::SerenityError;
 use serenity::Client;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt::Debug;
+use tokio::sync::Mutex;
 use tracing::field::debug;
 use tracing::{debug, error, info, trace, warn};
 
@@ -51,6 +52,9 @@ lazy_static! {
 pub struct DiscordAPI {
     pub client: Client,
     pub own_user: CurrentUser,
+    /// Event URLs already sent per DM channel, filled once per channel per run.
+    // ponytail: never invalidated, fine for a short-lived process; drop entries if the bot becomes long-running
+    dm_event_urls: Mutex<HashMap<ChannelId, HashSet<String>>>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -89,7 +93,11 @@ impl DiscordAPI {
 
         debug!("Own user id is {}", own_user.id);
 
-        Self { client, own_user }
+        Self {
+            client,
+            own_user,
+            dm_event_urls: Mutex::default(),
+        }
     }
 
     pub async fn get_messages(&self, channel_id: ChannelId) -> Vec<Message> {
@@ -621,6 +629,7 @@ impl DiscordAPI {
         {
             Ok(_) => {
                 record_dm_review_sent(MetricResult::Ok);
+                self.mark_event_sent_in_dm(&event_url, dm).await;
                 if let Some(comment) = comment {
                     self.add_reaction_to_message(&comment, PROCESSED_COMMENT_EMOJI)
                         .await;
@@ -694,6 +703,7 @@ impl DiscordAPI {
         {
             Ok(_) => {
                 record_dm_review_sent(MetricResult::Ok);
+                self.mark_event_sent_in_dm(event_url, &dm).await;
                 info!("Backfilled review for event '{}'", event_url);
                 Ok(true)
             }
@@ -885,11 +895,36 @@ impl DiscordAPI {
         event_url: &str,
         dm: &PrivateChannel,
     ) -> Result<bool, serenity::Error> {
+        let mut cache = self.dm_event_urls.lock().await;
+
+        if let Some(urls) = cache.get(&dm.id) {
+            return Ok(urls.contains(event_url));
+        }
+
+        let urls = self.fetch_dm_event_urls(dm).await?;
+        let sent = urls.contains(event_url);
+        cache.insert(dm.id, urls);
+
+        Ok(sent)
+    }
+
+    async fn mark_event_sent_in_dm(&self, event_url: &str, dm: &PrivateChannel) {
+        if let Some(urls) = self.dm_event_urls.lock().await.get_mut(&dm.id) {
+            urls.insert(event_url.to_string());
+        }
+    }
+
+    /// Pages through the whole DM history once, collecting every embed URL.
+    async fn fetch_dm_event_urls(
+        &self,
+        dm: &PrivateChannel,
+    ) -> Result<HashSet<String>, serenity::Error> {
+        let mut urls = HashSet::new();
         let mut last_message_id: Option<MessageId> = None;
         let mut searched_all_dms = false;
 
         while !searched_all_dms {
-            let mut filter = GetMessages::default();
+            let mut filter = GetMessages::new().limit(100);
 
             if let Some(last_message_id) = last_message_id {
                 filter = filter.before(last_message_id)
@@ -903,15 +938,11 @@ impl DiscordAPI {
                 e
             })?;
 
-            if messages_iter.iter().any(|msg| {
-                msg.embeds
-                    .first()
-                    .and_then(|embed| embed.url.clone())
-                    .unwrap_or_default()
-                    == event_url
-            }) {
-                return Ok(true);
-            }
+            urls.extend(
+                messages_iter
+                    .iter()
+                    .filter_map(|msg| msg.embeds.first().and_then(|embed| embed.url.clone())),
+            );
 
             match messages_iter.last() {
                 None => {
@@ -921,7 +952,7 @@ impl DiscordAPI {
             }
         }
 
-        Ok(false)
+        Ok(urls)
     }
 
     pub async fn get_guild(&self, channel_id: ChannelId) -> PartialGuild {
